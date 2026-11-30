@@ -1,3 +1,9 @@
+systemd (255.2-4deepin88) unstable; urgency=medium
+
+  * seccomp: deny O_TMPFILE with SUID/SGID modes in RestrictSUIDSGID=
+
+ -- deepin-ci-robot <packages@deepin.org>  Mon, 30 Nov 2026 10:29:30 +0800
+
 systemd (255.2-4deepin87) unstable; urgency=medium
 
   * Fix test-sysusers failing when built from the source package: the
