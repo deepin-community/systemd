@@ -1,3 +1,9 @@
+systemd (255.2-4deepin88) unstable; urgency=medium
+
+  * Backport upstream PR #44850: sd-dhcp-client: receive DHCPNAK while renewing. Bind the DHCPv4 UDP socket to INADDR_ANY and set the source address of the unicast REQUEST, RELEASE and DECLINE messages explicitly, so that a DHCPNAK broadcast by a server refusing the renewal is received immediately instead of only after T2 in the REBINDING state.
+
+ -- deepin-ci-robot <packages@deepin.org>  Tue, 01 Dec 2026 10:03:13 +0800
+
 systemd (255.2-4deepin87) unstable; urgency=medium
 
   * Fix test-sysusers failing when built from the source package: the
