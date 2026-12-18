@@ -1,3 +1,13 @@
+systemd (255.2-4deepin99) unstable; urgency=medium
+
+  * Fix the logind session controller tracking object lifetime: only install
+    the sd_bus_track object in the Session object once it is fully set up, so
+    that a failed TakeControl() or a forced controller takeover cannot leave a
+    stale tracking object behind. session_drop_controller() now always releases
+    the tracking object, and a new test covers the forced takeover case.
+
+ -- deepin-ci-robot <packages@deepin.org>  Fri, 18 Dec 2026 10:33:39 +0800
+
 systemd (255.2-4deepin98) unstable; urgency=medium
 
   * Integrate backport PRs #477-#498, #500 (23 patches; #499 already merged in

@@ -439,3 +439,4 @@ fix-resolved-dotls-resume-unverified-session.patch
 fix-seccomp-otmpfile-suid-sgid-bypass.patch
 fix-dhcp-client-receive-dhcpnak-while-renewing.patch
 fix-json-by-key-full-ret-key-references.patch
+fix-logind-session-controller-track-lifetime.patch
