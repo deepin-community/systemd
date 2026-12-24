@@ -1,0 +1,164 @@
+From 3b8f601471d5465d3b8bcc112625bd89af179b9e Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Wed, 16 Dec 2026 12:04:16 +0100
+Subject: [PATCH] nspawn: resolve PivotRoot= paths within the container tree
+ when pivoting
+
+So far the PivotRoot= paths were simply concatenated with the container
+root directory, and symlinks along the way were followed relative to the
+host's root directory. Let's instead resolve them via chase() within the
+container tree: the new root relative to the container root directory,
+and the old root relative to the new root. Then clone the new root via
+open_tree() and attach it via move_mount(), referencing the resolved
+inodes by fd.
+
+Add a test that covers symlinks in both paths.
+
+Backport note (255.2):
+  - v255.2 chase()/chaseat() have no CHASE_MUST_BE_DIRECTORY and chaseat() takes
+    no separate root fd, so the directory check is done explicitly via
+    fd_verify_directory() and the old root is resolved with
+    CHASE_AT_RESOLVE_IN_ROOT (which confines symlink and ".." resolution to the
+    passed detached clone fd).
+  - The test hunk (test/units/TEST-13-NSPAWN.nspawn.sh) is dropped: 255.2 does not
+    ship that test shard, and the OS-tree related assertions in it depend on the
+    sibling commit e20cb47f029be94ea01678d03094ab27559a9651
+    (verify_directory_os_tree() rework in src/nspawn/nspawn.c), which is not part
+    of this backport.
+
+Index: repo/src/nspawn/nspawn-mount.c
+===================================================================
+--- repo.orig/src/nspawn/nspawn-mount.c
++++ repo/src/nspawn/nspawn-mount.c
+@@ -10,6 +10,7 @@
+ #include "format-util.h"
+ #include "fs-util.h"
+ #include "label-util.h"
++#include "missing_syscall.h"
+ #include "mkdir-label.h"
+ #include "mount-util.h"
+ #include "mountpoint-util.h"
+@@ -1267,10 +1268,8 @@ int pivot_root_parse(char **pivot_root_n
+ }
+ 
+ int setup_pivot_root(const char *directory, const char *pivot_root_new, const char *pivot_root_old) {
+-        _cleanup_free_ char *directory_pivot_root_new = NULL;
+-        _cleanup_free_ char *pivot_tmp_pivot_root_old = NULL;
+-        char pivot_tmp[] = "/tmp/nspawn-pivot-XXXXXX";
+-        bool remove_pivot_tmp = false;
++        _cleanup_(umount_and_rmdir_and_freep) char *pivot_tmp = NULL;
++        _cleanup_close_ int new_fd = -EBADF, tree_fd = -EBADF;
+         int r;
+ 
+         assert(directory);
+@@ -1296,58 +1295,76 @@ int setup_pivot_root(const char *directo
+          *  - directory = /tmp/nspawn-root-123456
+          *  - pivot_root_new = /ostree/deploy/os/deploy/123abc
+          *  - pivot_root_old = /sysroot
+-         *  - directory_pivot_root_new =
+-         *       /tmp/nspawn-root-123456/ostree/deploy/os/deploy/123abc
+          *  - pivot_tmp = /tmp/nspawn-pivot-123456
+-         *  - pivot_tmp_pivot_root_old = /tmp/nspawn-pivot-123456/sysroot
++         *
++         * Both pivot_root_new and pivot_root_old are resolved within the container tree (the former
++         * relative to directory, the latter relative to the new root), so that symlinks in the image
++         * cannot redirect them to anywhere outside of it.
+          *
+          * Requires all file systems at directory and below to be mounted
+          * MS_PRIVATE or MS_SLAVE so they can be moved.
+          */
+-        directory_pivot_root_new = path_join(directory, pivot_root_new);
+-        if (!directory_pivot_root_new)
+-                return log_oom();
+ 
+-        /* Remount directory_pivot_root_new to make it movable. */
+-        r = mount_nofollow_verbose(LOG_ERR, directory_pivot_root_new, directory_pivot_root_new, NULL, MS_BIND, NULL);
++        r = chase(pivot_root_new, directory, CHASE_PREFIX_ROOT, /* ret_path= */ NULL, &new_fd);
+         if (r < 0)
+-                goto done;
++                return log_error_errno(r, "Failed to resolve '%s' below '%s': %m", pivot_root_new, directory);
+ 
+-        if (pivot_root_old) {
+-                if (!mkdtemp(pivot_tmp)) {
+-                        r = log_error_errno(errno, "Failed to create temporary directory: %m");
+-                        goto done;
+-                }
++        /* v255 does not have CHASE_MUST_BE_DIRECTORY, hence verify the result explicitly. */
++        r = fd_verify_directory(new_fd);
++        if (r < 0)
++                return log_error_errno(r, "Failed to resolve '%s' below '%s': %m", pivot_root_new, directory);
+ 
+-                remove_pivot_tmp = true;
+-                pivot_tmp_pivot_root_old = path_join(pivot_tmp, pivot_root_old);
+-                if (!pivot_tmp_pivot_root_old) {
+-                        r = log_oom();
+-                        goto done;
+-                }
++        /* Clone the new root into a detached mount, so that we can move it around. */
++        tree_fd = open_tree(new_fd, "", OPEN_TREE_CLONE|OPEN_TREE_CLOEXEC|AT_EMPTY_PATH);
++        if (tree_fd < 0)
++                return log_error_errno(errno, "Failed to clone '%s' below '%s': %m", pivot_root_new, directory);
++
++        new_fd = safe_close(new_fd);
+ 
+-                r = mount_nofollow_verbose(LOG_ERR, directory_pivot_root_new, pivot_tmp, NULL, MS_MOVE, NULL);
++        if (pivot_root_old) {
++                _cleanup_close_ int old_fd = -EBADF;
++
++                /* Resolve the old root within the detached clone before attaching it anywhere, so that
++                 * nothing is left mounted if this fails. v255 does not take a separate root fd in
++                 * chaseat(), hence request CHASE_AT_RESOLVE_IN_ROOT, which confines symlink resolution
++                 * (including absolute ones and "..") to the passed directory fd. */
++                r = chaseat(tree_fd, pivot_root_old, CHASE_AT_RESOLVE_IN_ROOT, /* ret_path= */ NULL, &old_fd);
+                 if (r < 0)
+-                        goto done;
++                        return log_error_errno(r, "Failed to resolve '%s' below '%s': %m", pivot_root_old, pivot_root_new);
+ 
+-                r = mount_nofollow_verbose(LOG_ERR, directory, pivot_tmp_pivot_root_old, NULL, MS_MOVE, NULL);
++                /* v255 does not have CHASE_MUST_BE_DIRECTORY, hence verify the result explicitly. */
++                r = fd_verify_directory(old_fd);
+                 if (r < 0)
+-                        goto done;
++                        return log_error_errno(r, "Failed to resolve '%s' below '%s': %m", pivot_root_old, pivot_root_new);
+ 
+-                r = mount_nofollow_verbose(LOG_ERR, pivot_tmp, directory, NULL, MS_MOVE, NULL);
++                r = inode_same_at(old_fd, "", tree_fd, "", AT_EMPTY_PATH);
+                 if (r < 0)
+-                        goto done;
+-        } else {
+-                r = mount_nofollow_verbose(LOG_ERR, directory_pivot_root_new, directory, NULL, MS_MOVE, NULL);
++                        return log_error_errno(r, "Failed to compare '%s' with '%s': %m", pivot_root_old, pivot_root_new);
++                if (r > 0)
++                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
++                                               "Old root directory '%s' resolves to the new root directory '%s', refusing.",
++                                               pivot_root_old, pivot_root_new);
++
++                r = mkdtemp_malloc("/tmp/nspawn-pivot-XXXXXX", &pivot_tmp);
+                 if (r < 0)
+-                        goto done;
+-        }
++                        return log_error_errno(r, "Failed to create temporary directory: %m");
+ 
+-done:
+-        if (remove_pivot_tmp)
+-                (void) rmdir(pivot_tmp);
++                if (move_mount(tree_fd, "", AT_FDCWD, pivot_tmp, MOVE_MOUNT_F_EMPTY_PATH) < 0)
++                        return log_error_errno(errno, "Failed to mount '%s' to '%s': %m", pivot_root_new, pivot_tmp);
+ 
+-        return r;
++                tree_fd = safe_close(tree_fd);
++
++                if (move_mount(AT_FDCWD, directory, old_fd, "", MOVE_MOUNT_T_EMPTY_PATH) < 0)
++                        return log_error_errno(errno, "Failed to move '%s' to '%s' below '%s': %m",
++                                               directory, pivot_root_old, pivot_root_new);
++
++                r = mount_nofollow_verbose(LOG_ERR, pivot_tmp, directory, /* fstype= */ NULL, MS_MOVE, /* options= */ NULL);
++                if (r < 0)
++                        return r;
++        } else if (move_mount(tree_fd, "", AT_FDCWD, directory, MOVE_MOUNT_F_EMPTY_PATH) < 0)
++                return log_error_errno(errno, "Failed to mount '%s' to '%s': %m", pivot_root_new, directory);
++
++        return 0;
+ }
+ 
+ #define NSPAWN_PRIVATE_FULLY_VISIBLE_PROCFS "/run/host/proc"
