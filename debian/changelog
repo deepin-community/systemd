@@ -1,3 +1,11 @@
+systemd (255.2-4deepin101) unstable; urgency=medium
+
+  * Fix DNSSEC ECDSA signature verification to use the OpenSSL 3 EVP API
+    instead of the deprecated EC_KEY/ECDSA_do_verify interfaces, preparing
+    for OpenSSL 4 support.
+
+ -- deepin-ci-robot <packages@deepin.org>  Thu, 24 Dec 2026 20:57:07 +0800
+
 systemd (255.2-4deepin100) unstable; urgency=medium
 
   * Fix false Google VM detection on physical Chromebooks by matching the
