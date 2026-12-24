@@ -1,3 +1,9 @@
+systemd (255.2-4deepin101) unstable; urgency=medium
+
+  * Backport the systemd-coredump ACL hardening: only grant access to a core dump when the crashed process and its crashing thread have uniform, unprivileged credentials at crash time, when they run in the host user namespace, and when those credentials match the ones recorded in the auxiliary vector. Refuse access for system, dynamic and container UIDs. Also apply the auxiliary-vector checks when no core file was written, and do not drop to the crashed process' user when access is refused, so the metadata stays in the system journal. The accompanying udev and importd fixes are not applicable to 255.2 because the affected code paths do not exist in this version.
+
+ -- deepin-ci-robot <packages@deepin.org>  Thu, 24 Dec 2026 11:22:08 +0800
+
 systemd (255.2-4deepin100) unstable; urgency=medium
 
   * Fix false Google VM detection on physical Chromebooks by matching the
