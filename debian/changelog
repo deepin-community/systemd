@@ -1,3 +1,11 @@
+systemd (255.2-4deepin101) unstable; urgency=medium
+
+  * Backport upstream ef7936e42e3d: journal-remote: close a raw connection on
+    ENOBUFS and E2BIG, like the HTTP path. Fixes a 100% CPU spin and importer
+    stream desync on the raw protocol path.
+
+ -- deepin-ci-robot <packages@deepin.org>  Thu, 24 Dec 2026 11:09:55 +0800
+
 systemd (255.2-4deepin100) unstable; urgency=medium
 
   * Fix false Google VM detection on physical Chromebooks by matching the
