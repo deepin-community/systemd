@@ -1,3 +1,13 @@
+systemd (255.2-4deepin101) unstable; urgency=medium
+
+  * Fix CHASE_SAFE relative symlink traversal: check a relative symlink
+    against the directory it was found in, so an unprivileged user cannot
+    use a link like /tmp/app -> ../etc to steer a privileged chaseat() walk
+    into a root-owned directory (systemd-tmpfiles, PIDFile=). Backport of
+    upstream PR #45335, including the chaseat() regression test.
+
+ -- deepin-ci-robot <packages@deepin.org>  Thu, 24 Dec 2026 11:14:10 +0800
+
 systemd (255.2-4deepin100) unstable; urgency=medium
 
   * Fix false Google VM detection on physical Chromebooks by matching the
