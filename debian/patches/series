@@ -442,3 +442,4 @@ fix-json-by-key-full-ret-key-references.patch
 test-54-install-dmi-sysfs.patch
 test-54-initramfs-tools-credential-hook.patch
 fix-detect-virt-google-dmi-prefix.patch
+fix-resolved-dnssec-validation-and-scope-checks.patch

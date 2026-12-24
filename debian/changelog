@@ -1,3 +1,9 @@
+systemd (255.2-4deepin101) unstable; urgency=medium
+
+  * Backport resolved DNSSEC security fixes: only dispatch replies to transactions of the matching scope, skip DNS-SD services left without records, retry without EDNS0 on authoritative empty NXDOMAIN replies lacking a SOA record, check for errors from positive wildcard proofs, and load libcrypto before checking the NSEC3 algorithm where applicable.
+
+ -- deepin-ci-robot <packages@deepin.org>  Thu, 24 Dec 2026 11:20:20 +0800
+
 systemd (255.2-4deepin100) unstable; urgency=medium
 
   * Fix false Google VM detection on physical Chromebooks by matching the
