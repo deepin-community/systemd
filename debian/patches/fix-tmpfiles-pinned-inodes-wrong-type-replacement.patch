@@ -1,0 +1,194 @@
+From 1fbe79de2d77b3c4a3ba2124e979352fc98161aa Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Wed, 30 Dec 2026 00:20:02 +0100
+Subject: [PATCH] tmpfiles: operate on pinned inodes when replacing inodes of
+ the wrong type
+
+When the "=" modifier is used we first look at an inode by name, and then
+open it by name again. Let's make sure the checks actually apply to the
+inode we end up operating on:
+
+- When removing a directory of the wrong type, open it with O_NOFOLLOW (we
+  already established it's a directory, not a symlink), and verify that
+  what we opened is the inode we looked at. Similar, when we look at an
+  inode a second time without following symlinks, verify that it is either
+  a symlink or still the same inode.
+
+- When descending into parent directories, repeat the ownership transition
+  check on the fd we opened. Symlinks remain supported here, except for
+  directories we just created ourselves, where we know there can't be any.
+
+Also fix the test case for symlinked parent directories: the symlink it
+created was dangling, and hence was replaced rather than followed. Add a
+separate test case for dangling symlinks, so that this remains covered, too.
+
+diff --git a/src/tmpfiles/tmpfiles.c b/src/tmpfiles/tmpfiles.c
+index 230ec09b..9d5a7c36 100644
+--- a/src/tmpfiles/tmpfiles.c
++++ b/src/tmpfiles/tmpfiles.c
+@@ -2538,9 +2538,19 @@ static int rm_if_wrong_type_safe(
+         /* If the target of the symlink was the wrong type, the link needs to be removed instead of the
+          * target, so make sure it is identified as a link and not a directory. */
+         if (follow_links) {
+-                r = fstatat_harder(parent_fd, name, &st, AT_SYMLINK_NOFOLLOW, REMOVE_CHMOD | REMOVE_CHMOD_RESTORE);
++                struct stat nofollow_st;
++
++                r = fstatat_harder(parent_fd, name, &nofollow_st, AT_SYMLINK_NOFOLLOW, REMOVE_CHMOD | REMOVE_CHMOD_RESTORE);
+                 if (r < 0)
+                         return log_error_errno(r, "Failed to stat \"%s\" at \"%s\": %m", name, strna(parent_name));
++
++                /* If this isn't a symlink, then it must be the very inode we checked above. */
++                if (!S_ISLNK(nofollow_st.st_mode) && !stat_inode_same(&st, &nofollow_st))
++                        return log_error_errno(SYNTHETIC_ERRNO(ESTALE),
++                                               "\"%s/%s\" was replaced while we were looking at it, refusing to remove it.",
++                                               strna(parent_name), name);
++
++                st = nofollow_st;
+         }
+ 
+         /* Do not remove mount points. */
+@@ -2554,11 +2564,22 @@ static int rm_if_wrong_type_safe(
+ 
+         if ((st.st_mode & S_IFMT) == S_IFDIR) {
+                 _cleanup_close_ int child_fd = -EBADF;
++                struct stat child_st;
+ 
+-                child_fd = openat(parent_fd, name, O_NOCTTY | O_CLOEXEC | O_DIRECTORY);
++                /* We determined above that this is a directory and not a symlink, hence don't follow
++                 * symlinks here, and validate that we pinned the very inode we checked. */
++                child_fd = openat(parent_fd, name, O_NOCTTY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+                 if (child_fd < 0)
+                         return log_error_errno(errno, "Failed to open \"%s\" at \"%s\": %m", name, strna(parent_name));
+ 
++                if (fstat(child_fd, &child_st) < 0)
++                        return log_error_errno(errno, "Failed to stat \"%s\" at \"%s\": %m", name, strna(parent_name));
++
++                if (!stat_inode_same(&st, &child_st))
++                        return log_error_errno(SYNTHETIC_ERRNO(ESTALE),
++                                               "\"%s/%s\" was replaced while we were looking at it, refusing to remove it.",
++                                               strna(parent_name), name);
++
+                 r = rm_rf_children(TAKE_FD(child_fd), REMOVE_ROOT|REMOVE_SUBVOLUME|REMOVE_PHYSICAL, &st);
+                 if (r < 0)
+                         return log_error_errno(r, "Failed to remove contents of \"%s\" at \"%s\": %m", name, strna(parent_name));
+@@ -2605,6 +2626,8 @@ static int mkdir_parents_rm_if_wrong_type(mode_t child_mode, const char *path) {
+         /* Check every parent directory in the path, except the last component */
+         for (const char *e = path;;) {
+                 _cleanup_close_ int next_fd = -EBADF;
++                struct stat next_st;
++                bool created = false;
+                 char t[path_len + 1];
+                 const char *s;
+ 
+@@ -2633,18 +2656,22 @@ static int mkdir_parents_rm_if_wrong_type(mode_t child_mode, const char *path) {
+                                 (void) fd_get_path(parent_fd, &parent_name);
+                                 return log_error_errno(r, "Failed to mkdir \"%s\" at \"%s\": %m", t, strnull(parent_name));
+                         }
++
++                        created = true;
+                 } else if (r < 0)
+                         /* rm_if_wrong_type_safe already logs errors. */
+                         return r;
+ 
+-                next_fd = RET_NERRNO(openat(parent_fd, t, O_NOCTTY | O_CLOEXEC | O_DIRECTORY));
++                /* Symlinks to directories are OK for pre-existing parents, but if we just created the
++                 * directory ourselves it cannot be a symlink. */
++                next_fd = RET_NERRNO(openat(parent_fd, t, O_NOCTTY | O_CLOEXEC | O_DIRECTORY | (created ? O_NOFOLLOW : 0)));
+                 if (next_fd < 0) {
+                         _cleanup_free_ char *parent_name = NULL;
+ 
+                         (void) fd_get_path(parent_fd, &parent_name);
+                         return log_error_errno(next_fd, "Failed to open \"%s\" at \"%s\": %m", t, strnull(parent_name));
+                 }
+-                r = RET_NERRNO(fstat(next_fd, &parent_st));
++                r = RET_NERRNO(fstat(next_fd, &next_st));
+                 if (r < 0) {
+                         _cleanup_free_ char *parent_name = NULL;
+ 
+@@ -2652,7 +2679,19 @@ static int mkdir_parents_rm_if_wrong_type(mode_t child_mode, const char *path) {
+                         return log_error_errno(r, "Failed to stat \"%s\" at \"%s\": %m", t, strnull(parent_name));
+                 }
+ 
++                /* rm_if_wrong_type_safe() checked the transition by name, let's check it again for the inode
++                 * we actually pinned. Do this for directories we just created, too: path_open_parent_safe()
++                 * applies the same rule to them later on anyway. */
++                if (unsafe_transition(&parent_st, &next_st)) {
++                        _cleanup_free_ char *parent_name = NULL;
++
++                        (void) fd_get_path(parent_fd, &parent_name);
++                        return log_error_errno(SYNTHETIC_ERRNO(ENOLINK),
++                                               "Unsafe transition from \"%s\" to \"%s\".", strnull(parent_name), t);
++                }
++
+                 close_and_replace(parent_fd, next_fd);
++                parent_st = next_st;
+         }
+ }
+ 
+diff --git a/test/test-systemd-tmpfiles.py b/test/test-systemd-tmpfiles.py
+index 37a5e9ef..ab2c23b3 100755
+--- a/test/test-systemd-tmpfiles.py
++++ b/test/test-systemd-tmpfiles.py
+@@ -84,7 +84,7 @@ def test_uninitialized_t():
+     test_line('w /foo - - - - "specifier for --user %t"',
+               user=True, returncode=0, extra={'env':{'HOME': os.getenv('HOME')}})
+ 
+-def test_content(line, expected, *, user, extra={}, subpath='/arg', path_cb=None):
++def test_content(line, expected, *, user, extra={}, subpath='/arg', path_cb=None, check_cb=None):
+     d = tempfile.TemporaryDirectory(prefix='test-content.', dir=temp_dir.name)
+     if path_cb is not None:
+         path_cb(d.name, subpath)
+@@ -94,6 +94,8 @@ def test_content(line, expected, *, user, extra={}, subpath='/arg', path_cb=None
+     content = open(arg).read()
+     print('expect: {!r}\nactual: {!r}'.format(expected, content))
+     assert content == expected
++    if check_cb is not None:
++        check_cb(d.name, subpath)
+ 
+ def test_valid_specifiers(*, user):
+     test_content('f {} - - - - two words', 'two words', user=user)
+@@ -187,16 +189,26 @@ def file(parent, subpath):
+     with open(path, 'wb') as f:
+         f.write(content.encode())
+ 
++def dangling_symlink(parent, subpath):
++    first_component = subpath.split('/')[1]
++    os.symlink('missing', parent + '/' + first_component)
++
+ def valid_symlink(parent, subpath):
+     target = 'link-target'
+-    link_path = parent + target
++    link_path = parent + '/' + target
+     os.makedirs(link_path, mode=0o755, exist_ok=True)
+     first_component = subpath.split('/')[1]
+     path = parent + '/' + first_component
+     os.symlink(target, path, target_is_directory=True)
+ 
++def check_valid_symlink(parent, subpath):
++    # The symlink must have been followed, not replaced.
++    path = parent + '/' + subpath.split('/')[1]
++    assert os.path.islink(path)
++    assert os.readlink(path) == 'link-target'
++
+ def test_hard_cleanup(*, user):
+-    type_cbs = [None, file, mkdir, symlink]
++    type_cbs = [None, file, mkdir, symlink, dangling_symlink]
+     if 'mkfifo' in dir(os):
+         type_cbs.append(mkfifo)
+ 
+@@ -207,7 +219,14 @@ def test_hard_cleanup(*, user):
+ 
+     # Test the case that a valid symlink is in the path.
+     label = 'valid_symlink-deep'
+-    test_content('f= {} - - - - ' + label, label, user=user, subpath='/deep/1/2', path_cb=valid_symlink)
++    test_content(
++        'f= {} - - - - ' + label,
++        label,
++        user=user,
++        subpath='/deep/1/2',
++        path_cb=valid_symlink,
++        check_cb=check_valid_symlink,
++    )
+ 
+ def test_base64():
+     test_content('f~ {} - - - - UGlmZgpQYWZmClB1ZmYgCg==', "Piff\nPaff\nPuff \n", user=False)

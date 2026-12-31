@@ -570,3 +570,4 @@ test-timesyncd-response-state.patch
 test-timesyncd-config-resolve.patch
 test-timesyncd-functional-coverage-markers.patch
 test-timesyncd-complete-functional-assertions.patch
+fix-tmpfiles-pinned-inodes-wrong-type-replacement.patch
