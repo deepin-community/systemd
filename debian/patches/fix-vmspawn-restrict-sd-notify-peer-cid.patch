@@ -1,0 +1,183 @@
+From 8528011264957461d701cdc947becf8d98568538 Mon Sep 17 00:00:00 2001
+From: Lennart Poettering <lennart@poettering.net>
+Date: Tue, 29 Dec 2026 09:03:00 +0100
+Subject: [PATCH] vmspawn: only accept sd_notify() messages from our own VM
+
+The AF_VSOCK socket we receive the VM's sd_notify() messages on is bound
+to VMADDR_CID_ANY, i.e. it is not bound to a specific peer. Let's
+hence check the CID of the peer after accepting a connection, and ignore
+the connection if it doesn't match the CID we assigned to our VM.
+
+Rate limit the log message about this, since it is triggered from the
+outside.
+
+[v255 backport note: 255.2 vmspawn has no NotifyConnectionData/read_vsock_notify()
+multi-message reader yet, so the peer CID check is applied in the existing one-shot
+vmspawn_dispatch_notify_fd() path and NotifyServerData replaces the plain int *
+exit_status userdata. src/basic/log-ratelimit.h does not exist in 255.2 either;
+log_ratelimit_warning() is provided by src/basic/log.h, so only "ratelimit.h" plus
+"time-util.h" (USEC_PER_SEC) are included. VSOCK_CID_IS_REGULAR() is unavailable and
+the peer address is validated with peer_len/svm_family checks instead.]
+
+Index: repo/src/vmspawn/vmspawn.c
+===================================================================
+--- repo.orig/src/vmspawn/vmspawn.c
++++ repo/src/vmspawn/vmspawn.c
+@@ -27,14 +27,19 @@
+ #include "path-util.h"
+ #include "pretty-print.h"
+ #include "process-util.h"
++#include "ratelimit.h"
+ #include "sd-event.h"
+ #include "signal-util.h"
+ #include "socket-util.h"
+ #include "strv.h"
++#include "time-util.h"
+ #include "tmpfile-util.h"
+ #include "vmspawn-settings.h"
+ #include "vmspawn-util.h"
+ 
++/* Anyone on the host may connect to our notification socket, hence don't let them flood the logs */
++#define NOTIFY_LOG_RATELIMIT ((const RateLimit) { .interval = 60 * USEC_PER_SEC, .burst = 3 })
++
+ static PagerFlags arg_pager_flags = 0;
+ static char *arg_image = NULL;
+ static char *arg_machine = NULL;
+@@ -287,6 +292,11 @@
+         return TAKE_FD(vsock_fd);
+ }
+ 
++typedef struct NotifyServerData {
++        unsigned cid; /* The CID of our VM, we'll only accept notifications from there */
++        int exit_status; /* The exit status reported by the VM, or INT_MAX if none was reported yet */
++} NotifyServerData;
++
+ static int vmspawn_dispatch_notify_fd(sd_event_source *source, int fd, uint32_t revents, void *userdata) {
+         char buf[NOTIFY_BUFFER_MAX+1];
+         const char *p = NULL;
+@@ -300,7 +310,8 @@
+         };
+         ssize_t n;
+         _cleanup_strv_free_ char **tags = NULL;
+-        int r, *exit_status = ASSERT_PTR(userdata);
++        NotifyServerData *server = ASSERT_PTR(userdata);
++        int r;
+ 
+         n = recvmsg_safe(fd, &msghdr, MSG_DONTWAIT);
+         if (ERRNO_IS_NEG_TRANSIENT(n))
+@@ -337,7 +348,7 @@
+ 
+         p = strv_find_startswith(tags, "EXIT_STATUS=");
+         if (p) {
+-                r = safe_atoi(p, exit_status);
++                r = safe_atoi(p, &server->exit_status);
+                 if (r < 0)
+                         log_warning_errno(r, "Failed to parse exit status from %s, ignoring: %m", p);
+         }
+@@ -349,29 +360,47 @@
+ }
+ 
+ static int vmspawn_dispatch_vsock_connections(sd_event_source *source, int fd, uint32_t revents, void *userdata) {
++        NotifyServerData *server = ASSERT_PTR(userdata);
+         int r;
+         sd_event *event;
+         _cleanup_close_ int conn_fd = -EBADF;
+ 
+-        assert(userdata);
++        assert(source);
++        assert(fd >= 0);
+ 
+         if (revents != EPOLLIN) {
+                 log_warning("Got unexpected poll event for vsock fd.");
+                 return 0;
+         }
+ 
+-        conn_fd = accept4(fd, NULL, NULL, SOCK_CLOEXEC|SOCK_NONBLOCK);
++        union sockaddr_union peer = {};
++        socklen_t peer_len = sizeof(peer);
++        conn_fd = accept4(fd, &peer.sa, &peer_len, SOCK_CLOEXEC|SOCK_NONBLOCK);
+         if (conn_fd < 0) {
+                 log_warning_errno(errno, "Failed to accept connection from vsock fd (%m), ignoring...");
+                 return 0;
+         }
+ 
++        /* We listen on VMADDR_CID_ANY, hence other VMs and local processes can connect to us too. Only
++         * process notifications that originate from our own VM. */
++        if (peer_len < sizeof(peer.vm) || peer.vm.svm_family != AF_VSOCK) {
++                log_ratelimit_warning(NOTIFY_LOG_RATELIMIT,
++                                      "Got notification connection with unexpected peer address, ignoring.");
++                return 0;
++        }
++        if (peer.vm.svm_cid != server->cid) {
++                log_ratelimit_warning(NOTIFY_LOG_RATELIMIT,
++                                      "Got notification connection from unexpected VSOCK CID %u (expected %u), ignoring.",
++                                      peer.vm.svm_cid, server->cid);
++                return 0;
++        }
++
+         event = sd_event_source_get_event(source);
+         if (!event)
+                 return log_error_errno(SYNTHETIC_ERRNO(ENOENT), "Failed to retrieve event from event source, exiting task");
+ 
+         /* add a new floating task to read from the connection */
+-        r = sd_event_add_io(event, NULL, conn_fd, revents, vmspawn_dispatch_notify_fd, userdata);
++        r = sd_event_add_io(event, NULL, conn_fd, revents, vmspawn_dispatch_notify_fd, server);
+         if (r < 0)
+                 return log_error_errno(r, "Failed to allocate notify connection event source: %m");
+ 
+@@ -381,10 +410,20 @@
+         return 0;
+ }
+ 
+-static int setup_notify_parent(sd_event *event, int fd, int *exit_status, sd_event_source **notify_event_source) {
++static int setup_notify_parent(
++                sd_event *event,
++                int fd,
++                NotifyServerData *server,
++                sd_event_source **notify_event_source) {
++
+         int r;
+ 
+-        r = sd_event_add_io(event, notify_event_source, fd, EPOLLIN, vmspawn_dispatch_vsock_connections, exit_status);
++        assert(event);
++        assert(fd >= 0);
++        assert(server);
++        assert(notify_event_source);
++
++        r = sd_event_add_io(event, notify_event_source, fd, EPOLLIN, vmspawn_dispatch_vsock_connections, server);
+         if (r < 0)
+                 return log_error_errno(r, "Failed to allocate notify socket event source: %m");
+ 
+@@ -681,9 +720,12 @@
+         }
+ 
+ 
+-        int exit_status = INT_MAX;
++        NotifyServerData notify_server = {
++                .cid = child_cid,
++                .exit_status = INT_MAX,
++        };
+         if (use_vsock) {
+-                r = setup_notify_parent(event, vsock_fd, &exit_status, &notify_event_source);
++                r = setup_notify_parent(event, vsock_fd, &notify_server, &notify_event_source);
+                 if (r < 0)
+                         return log_error_errno(r, "Failed to setup event loop to handle vsock notify events: %m");
+         }
+@@ -702,13 +744,13 @@
+                 return log_error_errno(r, "Failed to run event loop: %m");
+ 
+         if (use_vsock) {
+-                if (exit_status == INT_MAX) {
++                if (notify_server.exit_status == INT_MAX) {
+                         log_debug("Couldn't retrieve inner EXIT_STATUS from vsock");
+                         return EXIT_SUCCESS;
+                 }
+-                if (exit_status != 0)
+-                        log_warning("Non-zero exit code received: %d", exit_status);
+-                return exit_status;
++                if (notify_server.exit_status != 0)
++                        log_warning("Non-zero exit code received: %d", notify_server.exit_status);
++                return notify_server.exit_status;
+         }
+ 
+         return 0;
