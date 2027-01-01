@@ -1,0 +1,585 @@
+From 1b6795ff3cf16957bede6a5675b6c98fa4dbcecb Mon Sep 17 00:00:00 2001
+From: Luca Boccassi <luca.boccassi@gmail.com>
+Date: Thu, 31 Dec 2026 13:26:16 +0000
+Subject: [PATCH] pcre2-util: tighten how we use PCRE2 (#45703)
+
+Let's always operate in UTF-8 mode, i.e. set PCRE2_UTF. Log messages are
+not necessarily valid UTF-8, hence also set PCRE2_MATCH_INVALID_UTF, so
+that invalid sequences in them simply never match, instead of making
+matching fail altogether. This option was added in PCRE2 10.34 (from
+2019), hence require that version.
+
+Also set PCRE2_NEVER_BACKSLASH_C, since \C is documented to have
+undefined results in UTF mode.
+
+Finally, put bounds on the resources journald spends on applying
+LogFilterPatterns=: on the size of the compiled patterns, and on the
+memory and CPU time used for matching them against a message. If a limit
+is hit while matching, the message is kept. PCRE2's own match limit is
+not suitable for bounding the CPU time, since it applies separately to
+each position in the message a match is attempted at. Hence, use the
+callout logic instead, to check the CPU clock in regular intervals.
+[v255 backport note: the new unit test (src/test/test-pcre2-util.c and its
+src/test/meson.build registration) is not backported, as v255.2's test
+framework lacks the ASSERT_* helpers used there. The integration test is
+adapted to test/units/testsuite-04.LogFilterPatterns.sh (v255.2 layout) and
+does not use "journalctl -I", which is not available in v255.2. dlopen_pcre2()
+keeps its v255.2 signature without a log_level argument.]
+---
+diff --git a/man/journalctl.xml b/man/journalctl.xml
+--- a/man/journalctl.xml
++++ b/man/journalctl.xml
+@@ -401,7 +401,8 @@
+         specified regular expression. PERL-compatible regular expressions are used, see <citerefentry
+         project='url'><refentrytitle
+         url='http://pcre.org/current/doc/html/pcre2pattern.html'>pcre2pattern</refentrytitle><manvolnum>3</manvolnum></citerefentry>
+-        for a detailed description of the syntax.</para>
++        for a detailed description of the syntax. Patterns and messages are processed as UTF-8, and the
++        <literal>\C</literal> escape sequence is not supported.</para>
+ 
+         <para>If the pattern is all lowercase, matching is case insensitive.  Otherwise, matching is case
+         sensitive. This can be overridden with the <option>--case-sensitive</option> option, see
+diff --git a/man/systemd.exec.xml b/man/systemd.exec.xml
+--- a/man/systemd.exec.xml
++++ b/man/systemd.exec.xml
+@@ -3194,6 +3194,11 @@ StandardInputData=V2XigLJyZSBubyBzdHJhbm
+         against none of the allowed pattern are discarded. If no allowed patterns are defined, then all
+         messages are processed directly after going through denied filters.</para>
+ 
++        <para>Patterns and messages are processed as UTF-8, and the <literal>\C</literal> escape sequence is
++        not supported. The size of the patterns, and the CPU time and memory used for matching them against
++        each message, are limited. If a limit is hit while matching a message, the message is not filtered, and
++        filtering is suspended for a short time for the process the message originates from.</para>
++
+         <para>Filtering is based on the unit for which <varname>LogFilterPatterns=</varname> is defined, meaning log
+         messages coming from
+         <citerefentry><refentrytitle>systemd</refentrytitle><manvolnum>1</manvolnum></citerefentry> about the
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -1421,6 +1421,7 @@ libxkbcommon = dependency('xkbcommon',
+ conf.set10('HAVE_XKBCOMMON', libxkbcommon.found())
+ 
+ libpcre2 = dependency('libpcre2-8',
++                      version : '>= 10.34',
+                       required : get_option('pcre2'))
+ conf.set10('HAVE_PCRE2', libpcre2.found())
+ 
+diff --git a/src/journal/journald-client.c b/src/journal/journald-client.c
+--- a/src/journal/journald-client.c
++++ b/src/journal/journald-client.c
+@@ -1,10 +1,26 @@
+ /* SPDX-License-Identifier: LGPL-2.1-or-later */
+ 
++#include "alloc-util.h"
+ #include "cgroup-util.h"
+ #include "errno-util.h"
++#include "journal-internal.h"
+ #include "journald-client.h"
++#include "journald-context.h"
++#include "log.h"
+ #include "nulstr-util.h"
+ #include "pcre2-util.h"
++#include "set.h"
++#include "string-util.h"
++#include "strv.h"
++#include "time-util.h"
++
++/* Limits on the resources we spend on filtering: the size of all compiled patterns of a client taken together,
++ * and the CPU time spent on matching all of them against a single message. */
++#define LOG_FILTER_COMPILED_SIZE_MAX (512U * 1024U)
++#define LOG_FILTER_CPU_USEC_MAX (10 * USEC_PER_MSEC)
++
++/* For how long to suspend filtering for a client after hitting one of the limits while matching */
++#define LOG_FILTER_SUSPEND_USEC (1 * USEC_PER_SEC)
+ 
+ /* This consumes both `allow_list` and `deny_list` arguments. Hence, those arguments are not owned by the
+  * caller anymore and should not be freed. */
+@@ -15,12 +31,13 @@ static void client_set_filtering_pattern
+         set_free_and_replace(c->log_filter_denied_patterns, deny_list);
+ }
+ 
+-static int client_parse_log_filter_nulstr(const char *nulstr, size_t len, Set **ret) {
++static int client_parse_log_filter_nulstr(const char *nulstr, size_t len, size_t *size_left, Set **ret) {
+         _cleanup_set_free_ Set *s = NULL;
+         _cleanup_strv_free_ char **patterns_strv = NULL;
+         int r;
+ 
+         assert(nulstr);
++        assert(size_left);
+         assert(ret);
+ 
+         patterns_strv = strv_parse_nulstr(nulstr, len);
+@@ -30,7 +47,7 @@ static int client_parse_log_filter_nulst
+         STRV_FOREACH(pattern, patterns_strv) {
+                 _cleanup_(pattern_freep) pcre2_code *compiled_pattern = NULL;
+ 
+-                r = pattern_compile_and_log(*pattern, 0, &compiled_pattern);
++                r = pattern_compile_untrusted(*pattern, size_left, &compiled_pattern);
+                 if (r < 0)
+                         return r;
+ 
+@@ -80,13 +97,14 @@ int client_context_read_log_filter_patte
+                 return log_debug_errno(SYNTHETIC_ERRNO(EBADMSG),
+                                        "Missing delimiter in cgroup user.journald_log_filter_patterns attribute: %m");
+ 
+-        r = client_parse_log_filter_nulstr(xattr, deny_list_xattr - xattr, &allow_list);
++        size_t size_left = LOG_FILTER_COMPILED_SIZE_MAX;
++        r = client_parse_log_filter_nulstr(xattr, deny_list_xattr - xattr, &size_left, &allow_list);
+         if (r < 0)
+                 return r;
+ 
+         /* Use 'deny_list_xattr + 1' to skip '0xff'. */
+         ++deny_list_xattr;
+-        r = client_parse_log_filter_nulstr(deny_list_xattr, xattr_end - deny_list_xattr, &deny_list);
++        r = client_parse_log_filter_nulstr(deny_list_xattr, xattr_end - deny_list_xattr, &size_left, &deny_list);
+         if (r < 0)
+                 return r;
+ 
+@@ -97,17 +115,45 @@ int client_context_read_log_filter_patte
+ 
+ int client_context_check_keep_log(ClientContext *c, const char *message, size_t len) {
+         pcre2_code *regex;
++        int r;
+ 
+         if (!c || !message)
+                 return true;
+ 
+-        SET_FOREACH(regex, c->log_filter_denied_patterns)
+-                if (pattern_matches_and_log(regex, message, len, NULL) > 0)
++        if (set_isempty(c->log_filter_denied_patterns) && set_isempty(c->log_filter_allowed_patterns))
++                return true;
++
++        if (now(CLOCK_MONOTONIC) < c->log_filter_suspended_until)
++                return true;
++
++        /* All patterns share the same budget. If we run out of it, keep the message: better to log too much
++         * than to lose messages. Also suspend filtering for a while in that case, so that we don't spend the
++         * budget again on each subsequent message. Note that we keep the patterns around, since we might not
++         * be able to read them again: the process a stream was opened by might be gone already. */
++        usec_t deadline = usec_add(now(CLOCK_THREAD_CPUTIME_ID), LOG_FILTER_CPU_USEC_MAX);
++
++        SET_FOREACH(regex, c->log_filter_denied_patterns) {
++                r = pattern_matches_untrusted(regex, message, len, deadline);
++                if (r > 0)
+                         return false;
++                if (r < 0)
++                        goto fail;
++        }
+ 
+-        SET_FOREACH(regex, c->log_filter_allowed_patterns)
+-                if (pattern_matches_and_log(regex, message, len, NULL) > 0)
++        SET_FOREACH(regex, c->log_filter_allowed_patterns) {
++                r = pattern_matches_untrusted(regex, message, len, deadline);
++                if (r > 0)
+                         return true;
++                if (r < 0)
++                        goto fail;
++        }
+ 
+         return set_isempty(c->log_filter_allowed_patterns);
++
++fail:
++        log_ratelimit_warning_errno(r, JOURNAL_LOG_RATELIMIT,
++                                    "Failed to apply log filter patterns of %s, keeping message and suspending filtering temporarily: %m",
++                                    strna(c->unit));
++        c->log_filter_suspended_until = usec_add(now(CLOCK_MONOTONIC), LOG_FILTER_SUSPEND_USEC);
++        return true;
+ }
+diff --git a/src/journal/journald-context.c b/src/journal/journald-context.c
+--- a/src/journal/journald-context.c
++++ b/src/journal/journald-context.c
+@@ -184,6 +184,7 @@ static void client_context_reset(Server
+ 
+         c->log_filter_allowed_patterns = set_free_free(c->log_filter_allowed_patterns);
+         c->log_filter_denied_patterns = set_free_free(c->log_filter_denied_patterns);
++        c->log_filter_suspended_until = 0;
+ }
+ 
+ static ClientContext* client_context_free(Server *s, ClientContext *c) {
+diff --git a/src/journal/journald-context.h b/src/journal/journald-context.h
+--- a/src/journal/journald-context.h
++++ b/src/journal/journald-context.h
+@@ -59,6 +59,7 @@ struct ClientContext {
+ 
+         Set *log_filter_allowed_patterns;
+         Set *log_filter_denied_patterns;
++        usec_t log_filter_suspended_until; /* CLOCK_MONOTONIC */
+ };
+ 
+ int client_context_get(
+diff --git a/src/shared/pcre2-util.c b/src/shared/pcre2-util.c
+--- a/src/shared/pcre2-util.c
++++ b/src/shared/pcre2-util.c
+@@ -3,6 +3,7 @@
+ #include "dlfcn-util.h"
+ #include "log.h"
+ #include "pcre2-util.h"
++#include "time-util.h"
+ 
+ #if HAVE_PCRE2
+ static void *pcre2_dl = NULL;
+@@ -14,6 +15,18 @@ pcre2_code* (*sym_pcre2_compile)(PCRE2_S
+ int (*sym_pcre2_get_error_message)(int, PCRE2_UCHAR *, PCRE2_SIZE);
+ int (*sym_pcre2_match)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, PCRE2_SIZE, uint32_t, pcre2_match_data *, pcre2_match_context *);
+ PCRE2_SIZE* (*sym_pcre2_get_ovector_pointer)(pcre2_match_data *);
++pcre2_match_context* (*sym_pcre2_match_context_create)(pcre2_general_context *);
++void (*sym_pcre2_match_context_free)(pcre2_match_context *);
++int (*sym_pcre2_pattern_info)(const pcre2_code *, uint32_t, void *);
++int (*sym_pcre2_set_callout)(pcre2_match_context *, int (*)(pcre2_callout_block *, void *), void *);
++int (*sym_pcre2_set_heap_limit)(pcre2_match_context *, uint32_t);
++
++/* The maximum amount of memory to use for backtracking when matching an untrusted pattern, in KiB */
++#define PATTERN_UNTRUSTED_HEAP_MAX_KIB (16U * 1024U)
++
++/* How much work to do between two checks of the CPU clock when matching an untrusted pattern, very roughly in
++ * bytes processed */
++#define PATTERN_UNTRUSTED_WORK_PER_CHECK (256U * 1024U)
+ 
+ DEFINE_HASH_OPS_WITH_KEY_DESTRUCTOR(
+         pcre2_code_hash_ops_free,
+@@ -43,17 +56,27 @@ int dlopen_pcre2(void) {
+                         DLSYM_ARG(pcre2_compile),
+                         DLSYM_ARG(pcre2_get_error_message),
+                         DLSYM_ARG(pcre2_match),
+-                        DLSYM_ARG(pcre2_get_ovector_pointer));
++                        DLSYM_ARG(pcre2_get_ovector_pointer),
++                        DLSYM_ARG(pcre2_match_context_create),
++                        DLSYM_ARG(pcre2_match_context_free),
++                        DLSYM_ARG(pcre2_pattern_info),
++                        DLSYM_ARG(pcre2_set_callout),
++                        DLSYM_ARG(pcre2_set_heap_limit));
+ #else
+         return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "PCRE2 support is not compiled in.");
+ #endif
+ }
+ 
+-int pattern_compile_and_log(const char *pattern, PatternCompileCase case_, pcre2_code **ret) {
++static int pattern_compile_internal(
++                const char *pattern,
++                PatternCompileCase case_,
++                unsigned flags,
++                int log_level,
++                pcre2_code **ret) {
++
+ #if HAVE_PCRE2
+         PCRE2_SIZE erroroffset;
+         _cleanup_(sym_pcre2_code_freep) pcre2_code *p = NULL;
+-        unsigned flags = 0;
+         int errorcode, r;
+ 
+         assert(pattern);
+@@ -63,7 +86,7 @@ int pattern_compile_and_log(const char *
+                 return r;
+ 
+         if (case_ == PATTERN_COMPILE_CASE_INSENSITIVE)
+-                flags = PCRE2_CASELESS;
++                flags |= PCRE2_CASELESS;
+         else if (case_ == PATTERN_COMPILE_CASE_AUTO) {
+                 _cleanup_(sym_pcre2_match_data_freep) pcre2_match_data *md = NULL;
+                 bool has_case;
+@@ -71,22 +94,33 @@ int pattern_compile_and_log(const char *
+ 
+                 md = sym_pcre2_match_data_create(1, NULL);
+                 if (!md)
+-                        return log_oom();
++                        return log_full_errno(log_level, SYNTHETIC_ERRNO(ENOMEM), "Out of memory.");
+ 
+-                r = pattern_compile_and_log("[[:upper:]]", PATTERN_COMPILE_CASE_SENSITIVE, &cs);
++                /* Don't use [[:upper:]] here, it only covers ASCII, while PCRE2_CASELESS covers all of Unicode
++                 * in UTF-8 mode, including titlecase letters. */
++                r = pattern_compile_internal("[\\p{Lu}\\p{Lt}]", PATTERN_COMPILE_CASE_SENSITIVE, /* flags= */ 0, log_level, &cs);
+                 if (r < 0)
+                         return r;
+ 
+                 r = sym_pcre2_match(cs, (PCRE2_SPTR8) pattern, PCRE2_ZERO_TERMINATED, 0, 0, md, NULL);
+                 has_case = r >= 0;
+ 
+-                flags = !has_case * PCRE2_CASELESS;
++                if (!has_case)
++                        flags |= PCRE2_CASELESS;
+         }
+ 
+         log_debug("Doing case %s matching based on %s",
+                   flags & PCRE2_CASELESS ? "insensitive" : "sensitive",
+                   case_ != PATTERN_COMPILE_CASE_AUTO ? "request" : "pattern casing");
+ 
++        /* Always operate in UTF-8 mode. Log messages are not necessarily valid UTF-8 however, hence set
++         * PCRE2_MATCH_INVALID_UTF, so that invalid sequences simply never match, instead of making matching
++         * fail altogether.
++         *
++         * \C matches a single byte even in UTF-8 mode, and might thus leave the matching point in the middle
++         * of a character, which PCRE2 documents as having undefined results. Hence, never allow it. */
++        flags |= PCRE2_UTF|PCRE2_MATCH_INVALID_UTF|PCRE2_NEVER_BACKSLASH_C;
++
+         p = sym_pcre2_compile((PCRE2_SPTR8) pattern,
+                               PCRE2_ZERO_TERMINATED, flags, &errorcode, &erroroffset, NULL);
+         if (!p) {
+@@ -94,9 +128,9 @@ int pattern_compile_and_log(const char *
+ 
+                 r = sym_pcre2_get_error_message(errorcode, buf, sizeof buf);
+ 
+-                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+-                                       "Bad pattern \"%s\": %s", pattern,
+-                                       r < 0 ? "unknown error" : (char *)buf);
++                return log_full_errno(log_level, SYNTHETIC_ERRNO(EINVAL),
++                                      "Bad pattern \"%s\": %s", pattern,
++                                      r < 0 ? "unknown error" : (char *)buf);
+         }
+ 
+         if (ret)
+@@ -104,7 +138,146 @@ int pattern_compile_and_log(const char *
+ 
+         return 0;
+ #else
+-        return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "PCRE2 support is not compiled in.");
++        return log_full_errno(log_level, SYNTHETIC_ERRNO(EOPNOTSUPP), "PCRE2 support is not compiled in.");
++#endif
++}
++
++int pattern_compile_and_log(const char *pattern, PatternCompileCase case_, pcre2_code **ret) {
++        return pattern_compile_internal(pattern, case_, /* flags= */ 0, LOG_ERR, ret);
++}
++
++int pattern_compile_untrusted(const char *pattern, size_t *size_left, pcre2_code **ret) {
++#if HAVE_PCRE2
++        _cleanup_(sym_pcre2_code_freep) pcre2_code *p = NULL;
++        size_t size;
++        int r;
++
++        assert(pattern);
++        assert(size_left);
++        assert(ret);
++
++        /* Compiles a pattern for use with pattern_matches_untrusted(). The size of the compiled pattern is
++         * subtracted from *size_left, and the pattern is refused if it is larger than that. (PCRE2 on its own
++         * only enforces a limit on the size of each individual pattern.)
++         *
++         * PCRE2_AUTO_CALLOUT makes PCRE2 call us back before each item of the pattern it processes, which
++         * pattern_matches_untrusted() relies on.
++         *
++         * Since the pattern is not under our control, only log at debug level. */
++
++        r = pattern_compile_internal(pattern, PATTERN_COMPILE_CASE_AUTO, PCRE2_AUTO_CALLOUT, LOG_DEBUG, &p);
++        if (r < 0)
++                return r;
++
++        r = sym_pcre2_pattern_info(p, PCRE2_INFO_SIZE, &size);
++        if (r < 0)
++                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Failed to query size of compiled pattern.");
++
++        if (size > *size_left)
++                return log_debug_errno(SYNTHETIC_ERRNO(E2BIG), "Compiled patterns are too large, refusing.");
++
++        *size_left -= size;
++        *ret = TAKE_PTR(p);
++        return 0;
++#else
++        return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "PCRE2 support is not compiled in.");
++#endif
++}
++
++#if HAVE_PCRE2
++typedef struct MatchBudget {
++        usec_t cpu_deadline;
++        size_t work;
++} MatchBudget;
++
++static int match_budget_callout(pcre2_callout_block *block, void *userdata) {
++        MatchBudget *b = ASSERT_PTR(userdata);
++
++        assert(block);
++
++        /* Called before each item of the pattern is processed. Reading the CPU clock requires a syscall,
++         * hence don't do that each time. The captured groups are copied on each backtracking point, hence take
++         * their size into account. A single item might also scan the whole message, but typically only looks
++         * at a few characters, hence only account for a fraction of the message size: this keeps the clock
++         * checks cheap for regular patterns, while still bounding the work done between two of them. */
++        b->work += 64 + block->subject_length / 16 + block->capture_top * 2 * sizeof(PCRE2_SIZE);
++        if (b->work < PATTERN_UNTRUSTED_WORK_PER_CHECK)
++                return 0;
++
++        b->work = 0;
++
++        return now(CLOCK_THREAD_CPUTIME_ID) >= b->cpu_deadline ? PCRE2_ERROR_CALLOUT : 0;
++}
++#endif
++
++int pattern_matches_untrusted(pcre2_code *compiled_pattern, const char *message, size_t size, usec_t cpu_deadline) {
++#if HAVE_PCRE2
++        _cleanup_(sym_pcre2_match_context_freep) pcre2_match_context *context = NULL;
++        _cleanup_(sym_pcre2_match_data_freep) pcre2_match_data *md = NULL;
++        int r;
++
++        assert(compiled_pattern);
++        assert(message);
++        assert(sym_pcre2_match); /* See pattern_matches_and_log() */
++
++        /* Matches the message against a pattern compiled with pattern_compile_untrusted(), but gives up with
++         * -ETIME once the CPU clock of the calling thread (i.e. CLOCK_THREAD_CPUTIME_ID) passes the specified
++         * deadline, and with -ENOBUFS if one of PCRE2's own resource limits (i.e. the heap limit we set, or the
++         * match and depth limits, which patterns may lower) is hit.
++         *
++         * Note that PCRE2's own match limit is not suitable for bounding the run-time: it applies
++         * separately to each position in the message a match is attempted at, and does not take into account
++         * how expensive each step is. */
++
++        if (now(CLOCK_THREAD_CPUTIME_ID) >= cpu_deadline)
++                return -ETIME;
++
++        md = sym_pcre2_match_data_create(1, NULL);
++        if (!md)
++                return log_oom_debug();
++
++        context = sym_pcre2_match_context_create(NULL);
++        if (!context)
++                return log_oom_debug();
++
++        MatchBudget budget = {
++                .cpu_deadline = cpu_deadline,
++        };
++
++        (void) sym_pcre2_set_callout(context, match_budget_callout, &budget);
++        (void) sym_pcre2_set_heap_limit(context, PATTERN_UNTRUSTED_HEAP_MAX_KIB);
++
++        r = sym_pcre2_match(compiled_pattern,
++                            (const unsigned char *) message,
++                            size,
++                            0,      /* start at offset 0 in the subject */
++                            0,      /* default options */
++                            md,
++                            context);
++        if (r >= 0)
++                return true;
++
++        switch (r) {
++
++        case PCRE2_ERROR_NOMATCH:
++                return false;
++
++        case PCRE2_ERROR_CALLOUT:
++                return -ETIME;
++
++        case PCRE2_ERROR_HEAPLIMIT:
++        case PCRE2_ERROR_MATCHLIMIT:
++        case PCRE2_ERROR_DEPTHLIMIT:
++                return -ENOBUFS;
++
++        case PCRE2_ERROR_NOMEMORY:
++                return -ENOMEM;
++
++        default:
++                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Pattern matching failed with PCRE2 error %i.", r);
++        }
++#else
++        return log_debug_errno(SYNTHETIC_ERRNO(EOPNOTSUPP), "PCRE2 support is not compiled in.");
+ #endif
+ }
+ 
+diff --git a/src/shared/pcre2-util.h b/src/shared/pcre2-util.h
+--- a/src/shared/pcre2-util.h
++++ b/src/shared/pcre2-util.h
+@@ -3,6 +3,7 @@
+ 
+ #include "hash-funcs.h"
+ #include "macro.h"
++#include "time-util.h"
+ 
+ #if HAVE_PCRE2
+ 
+@@ -16,8 +17,14 @@ extern pcre2_code* (*sym_pcre2_compile)(
+ extern int (*sym_pcre2_get_error_message)(int, PCRE2_UCHAR *, PCRE2_SIZE);
+ extern int (*sym_pcre2_match)(const pcre2_code *, PCRE2_SPTR, PCRE2_SIZE, PCRE2_SIZE, uint32_t, pcre2_match_data *, pcre2_match_context *);
+ extern PCRE2_SIZE* (*sym_pcre2_get_ovector_pointer)(pcre2_match_data *);
++extern pcre2_match_context* (*sym_pcre2_match_context_create)(pcre2_general_context *);
++extern void (*sym_pcre2_match_context_free)(pcre2_match_context *);
++extern int (*sym_pcre2_pattern_info)(const pcre2_code *, uint32_t, void *);
++extern int (*sym_pcre2_set_callout)(pcre2_match_context *, int (*)(pcre2_callout_block *, void *), void *);
++extern int (*sym_pcre2_set_heap_limit)(pcre2_match_context *, uint32_t);
+ 
+ DEFINE_TRIVIAL_CLEANUP_FUNC_FULL(pcre2_match_data*, sym_pcre2_match_data_free, NULL);
++DEFINE_TRIVIAL_CLEANUP_FUNC_FULL(pcre2_match_context*, sym_pcre2_match_context_free, NULL);
+ DEFINE_TRIVIAL_CLEANUP_FUNC_FULL(pcre2_code*, sym_pcre2_code_free, NULL);
+ #else
+ 
+@@ -37,6 +44,11 @@ typedef enum {
+ 
+ int pattern_compile_and_log(const char *pattern, PatternCompileCase case_, pcre2_code **ret);
+ int pattern_matches_and_log(pcre2_code *compiled_pattern, const char *message, size_t size, size_t *ret_ovec);
++
++/* Variants of the above for patterns from untrusted sources, with bounds on the resources they may consume */
++int pattern_compile_untrusted(const char *pattern, size_t *size_left, pcre2_code **ret);
++int pattern_matches_untrusted(pcre2_code *compiled_pattern, const char *message, size_t size, usec_t cpu_deadline);
++
+ void *pattern_free(pcre2_code *p);
+ 
+ DEFINE_TRIVIAL_CLEANUP_FUNC(pcre2_code*, pattern_free);
+diff --git a/test/units/testsuite-04.LogFilterPatterns.sh b/test/units/testsuite-04.LogFilterPatterns.sh
+--- a/test/units/testsuite-04.LogFilterPatterns.sh
++++ b/test/units/testsuite-04.LogFilterPatterns.sh
+@@ -30,6 +30,56 @@ run_service_and_fetch_logs() {
+     systemctl stop "$unit"
+ }
+ 
++test_budget() {
++    local service="logs-filtering-budget.service" start
++
++    # The process the stdout stream was opened by exits early on, i.e. journald cannot read the patterns again
++    # later. Wait for the first message to be processed before that, so that it can read them at least once.
++    cat >/run/logs-filtering-budget.sh <<'EOF'
++#!/usr/bin/env bash
++set -e
++
++echo "first"
++journalctl --sync
++
++(
++    # Make sure our parent is gone, and that the cached metadata is considered outdated
++    sleep 3
++    printf '%sz\n' "$(head -c 20000 /dev/zero | tr '\0' a)"
++    journalctl --sync
++    # Wait until filtering is resumed
++    sleep 3
++    echo "second z"
++    echo "last"
++    journalctl --sync
++) &
++EOF
++    chmod +x /run/logs-filtering-budget.sh
++
++    # The deny pattern matches everything that contains a "z", but takes excessively long to get there for the
++    # long line.
++    cat >"/run/systemd/system/$service" <<'EOF'
++[Service]
++Type=forking
++ExecStart=/run/logs-filtering-budget.sh
++SyslogLevel=notice
++LogLevelMax=info
++LogFilterPatterns=~(a+)+[xy]|z
++EOF
++    systemctl daemon-reload
++    start="$(date '+%Y-%m-%d %T.%6N')"
++    systemctl start "$service"
++    timeout 60 bash -c "while systemctl --quiet is-active '$service'; do sleep .5; done"
++    journalctl --sync
++
++    journalctl -q -u "$service" -S "$start" -o cat | grep -x "first" >/dev/null
++    # The message is kept if we run out of budget
++    journalctl -q -u "$service" -S "$start" -o cat | grep -xE "a+z" >/dev/null
++    # And afterwards filtering is resumed
++    (! journalctl -q -u "$service" -S "$start" -o cat | grep -x "second z" >/dev/null)
++    journalctl -q -u "$service" -S "$start" -o cat | grep -x "last" >/dev/null
++}
++
+ if cgroupfs_supports_user_xattrs; then
+     # Accept all log messages
+     add_logs_filtering_override "logs-filtering.service" "00-reset" ""
+@@ -78,5 +128,8 @@ if cgroupfs_supports_user_xattrs; then
+     add_logs_filtering_override "delegated-cgroup-filtering.service" "01-discard-hello" "~hello"
+     [[ -z $(run_service_and_fetch_logs "delegated-cgroup-filtering.service") ]]
+ 
++    test_budget
++
+     rm -rf /run/systemd/system/{logs-filtering,delegated-cgroup-filtering}.service.d
++    rm -f /run/systemd/system/logs-filtering-budget.service /run/logs-filtering-budget.sh
+ fi

@@ -1,3 +1,9 @@
+systemd (255.2-4deepin108) unstable; urgency=medium
+
+  * Harden PCRE2 usage in journald log filtering: match in UTF-8 mode, reject the \C escape, require PCRE2 >= 10.34 and bound the size, memory and CPU time spent on LogFilterPatterns=
+
+ -- deepin-ci-robot <packages@deepin.org>  Fri, 01 Jan 2027 10:09:33 +0800
+
 systemd (255.2-4deepin107) unstable; urgency=medium
 
   * Expand timesyncd unit and TEST-45 integration coverage:

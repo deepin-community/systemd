@@ -570,3 +570,4 @@ test-timesyncd-response-state.patch
 test-timesyncd-config-resolve.patch
 test-timesyncd-functional-coverage-markers.patch
 test-timesyncd-complete-functional-assertions.patch
+fix-pcre2-util-tighten-pcre2-usage.patch
